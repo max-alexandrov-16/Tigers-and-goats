@@ -56,7 +56,7 @@ class ActorModel(nn.Module):
     def __init__(self, size):
         super(ActorModel, self).__init__()
         self.size = size
-        self.input_size = self.size**2 + 1
+        self.input_size = self.size**2 + 3
         self.output_size = 2 * self.size**2
 
         self.fc1 = nn.Linear(self.input_size, 2 * self.input_size)
@@ -69,7 +69,7 @@ class ActorModel(nn.Module):
 
         self.output = nn.Linear(2 * self.input_size, self.output_size)
 
-        self.activation = F.relu
+        self.activation = F.leaky_relu
 
     def forward(self, x):
         x = self.activation(self.fc1(x))
@@ -116,7 +116,7 @@ class CNNActorModel(nn.Module):
         self.layer_norm1 = nn.LayerNorm(2 * self.input_size)
         self.layer_norm2 = nn.LayerNorm(4 * self.input_size)
 
-        self.activation = F.relu
+        self.activation = F.leaky_relu
 
     def forward(self, x):
         # x: (batch_size, 26) = (25 board + 1 flag)
@@ -157,7 +157,7 @@ class CriticModel(nn.Module):
     def __init__(self, size):
         super(CriticModel, self).__init__()
         self.size = size
-        self.input_size = self.size**2 + 1
+        self.input_size = self.size**2 + 3
 
         self.fc1 = nn.Linear(self.input_size, 2 * self.input_size)
         self.fc2 = nn.Linear(2 * self.input_size, 4 * self.input_size)
@@ -186,7 +186,7 @@ class CriticModel(nn.Module):
 
         x = self.activation(self.fc5(x))
         x = self.output(x)
-        return x
+        return torch.tanh(x)  # Stabilize outputx
 
     def predict_value(self, model_input):
         """

@@ -638,5 +638,446 @@ class ActorCriticGoatAgent():
 
 
 
+class PPOActorCriticGoatAgent():
 
+    def __init__(self, actor_model,critic_model,goat_env,board_dimension,reward_scheme,actor_optimizer,critic_optimizer,max_number_of_turns = 40):
+        self.actor = actor_model
+        self.critic = critic_model
+        self.actor_optimizer = actor_optimizer
+        self.critic_optimizer = critic_optimizer
+        self.gamma = 0.99
+        self.board_dimension = board_dimension
+        self.goat_env = goat_env
+        self.max_number_of_turns = max_number_of_turns
+        self.reward_scheme = reward_scheme
+        self.monitoring_state_and_flag_1 = None
+        self.monitoring_state_and_flag_2 = None
+        self.monitoring_state_and_flag_3 = None
+        self.monitoring_distributions_1 = []
+        self.monitoring_distributions_2 = []
+        self.monitoring_distributions_3 = []
+        self.trajectories = []
+        self.entropies = []
+        self.lengths = []
+        self.probs = []
+        
+    
+
+    def collect_trajectory(self):
+        """
+        Collect a single trajectory, populate class monitoring lists and return trajectory dict.
+        The returned trajectory contains:
+        'states' (list of numpy arrays),
+        'actions' (list of ints or tuples),
+        'log_probs' (list of detached tensors),
+        'rewards' (list of floats/ints),
+        'values' (list of detached tensors aligned with states),
+        'dones' (list of bools),
+        'bootstrap_value' (detached tensor = V(s_{T+1}))
+        Class-level lists populated: self.states, self.probs, self.entropies, self.actions,
+        self.log_probs, self.values, self.rewards, self.dones
+        """
+        trajectory = {
+            'states': [],
+            'flags': [],
+            'actions': [],
+            'log_probs': [],
+            'rewards': [],
+            'values': [],
+            'dones': [],
+            'bootstrap_value': None
+        }
+        length = 0
+        entropies = []
+
+        for _ in range(self.max_number_of_turns):
+            # env state + flag
+            state = self.goat_env.return_state()
+            flag = self.goat_env.return_goat_placement_flag()
+
+            # sample action using current policy (returns dists and sampled actions)
+            goat_or_spot_action, goat_move_action, goat_or_spot_dist, goat_move_dist = \
+                self.predict_action(state, flag)
+
+            # critic value for current state
+            value = self.predict_value(state, flag)
+
+            # compute log_prob and entropy for monitoring
+            if goat_move_dist is not None:
+                log_prob = goat_or_spot_dist.log_prob(goat_or_spot_action) + goat_move_dist.log_prob(goat_move_action)
+                entropy = goat_or_spot_dist.entropy() + goat_move_dist.entropy()
+            else:
+                log_prob = goat_or_spot_dist.log_prob(goat_or_spot_action)
+                entropy = goat_or_spot_dist.entropy()
+
+            # selected action in env format
+            if goat_move_dist is not None:
+                action = (goat_or_spot_action.item(), goat_move_action.item())
+            else:
+                action = goat_or_spot_action.item()
+
+            reward = self.goat_env.step(action)
+            done = reward == self.reward_scheme["losing"] or reward == self.reward_scheme["winning"]
+
+
+            # append to local trajectory
+            trajectory['states'].append(state)
+            trajectory['flags'].append(flag)
+            trajectory['actions'].append(action)
+            trajectory['log_probs'].append(log_prob.detach())
+            trajectory['rewards'].append(reward)
+            trajectory['values'].append(value.detach())
+            trajectory['dones'].append(done)
+            entropies.append(entropy.detach().cpu().numpy())
+            length += 1
+           
+            if done:
+                break  
+
+        # bootstrap value (separate from values list)
+        if len(trajectory['dones']) == 0:
+            # nothing collected
+            trajectory['bootstrap_value'] = torch.tensor([0.0], dtype=torch.float32)
+        elif trajectory['dones'][-1]:
+            # terminal, no future value
+            trajectory['bootstrap_value'] = torch.tensor([0.0], dtype=torch.float32)
+        else:
+            next_state = self.goat_env.return_state()
+            next_flag = self.goat_env.return_goat_placement_flag()
+            trajectory['bootstrap_value'] = self.predict_value(next_state, next_flag).detach()
+
+        self.trajectories.append(trajectory)
+        self.entropies.append(np.mean(entropies))
+        self.lengths.append(length)
+
+        return trajectory
+    
+    def compute_gae(self, trajectory, lam=0.95):
+        rewards = trajectory['rewards']             # list floats / ints
+        values = [float(v.item()) for v in trajectory['values']]  # list of floats (detached)
+        bootstrap = float(trajectory['bootstrap_value'].item())
+
+        N = len(rewards)
+        advantages = np.zeros(N, dtype=np.float32)
+        gae = 0.0
+        for t in reversed(range(N)):
+            v_t = values[t]
+            v_next = values[t+1] if t+1 < N else bootstrap
+            mask = 0.0 if trajectory['dones'][t] else 1.0
+            delta = rewards[t] + self.gamma * v_next * mask - v_t
+            gae = delta + self.gamma * lam * mask * gae
+            advantages[t] = gae
+
+        advantages = torch.tensor(advantages, dtype=torch.float32)          
+        returns = advantages + torch.tensor(values, dtype=torch.float32)    
+        return advantages.detach(), returns.detach()
+    
+    def prepare_batch(self, trajectory, advantages, returns):
+        """
+        Converts trajectory into tensors for vectorized PPO update.
+        Stores raw states and flags separately for clarity.
+        """
+        states = trajectory['states']
+        flags = trajectory['flags']            
+        actions = trajectory['actions']
+        old_log_probs = torch.stack(trajectory['log_probs']).detach()
+        
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        returns = returns                     # keep as 1D tensor
+
+        return {
+            'states': states,                 
+            'flags': flags,                   
+            'actions': actions,
+            'old_log_probs': old_log_probs,
+            'advantages': advantages,
+            'returns': returns
+        }
+    
+    def compute_log_probs_and_values(self, batch_data):
+        states = batch_data['states']
+        flags = batch_data['flags']
+        actions = batch_data['actions']
+
+        log_probs_batch = []
+        value_preds_list = []
+
+        for s, f, a in zip(states, flags, actions):
+            # Concatenate state and flag for model input
+            model_input = self._prepare_model_input(s, f)
+
+            # Compute distributions for this state
+            _, _, goat_or_spot_dist, goat_move_dist = self.predict_action(s, f)
+
+            # Compute log-prob
+            if isinstance(a, tuple):
+                g_action, m_action = a
+                log_prob = goat_or_spot_dist.log_prob(torch.tensor(g_action)) \
+                        + goat_move_dist.log_prob(torch.tensor(m_action))
+            else:
+                log_prob = goat_or_spot_dist.log_prob(torch.tensor(a))
+            log_probs_batch.append(log_prob)
+
+            # Critic value
+            value_preds_list.append(self.critic.predict_value(model_input))
+
+        log_probs_batch = torch.stack(log_probs_batch)
+        value_preds = torch.stack(value_preds_list)
+
+        return log_probs_batch, value_preds
+
+
+    def compute_ppo_losses(self, log_probs_batch, batch_data, value_preds, eps_clip=0.2):
+        """
+        Computes PPO actor and critic losses.
+        """
+        ratios = torch.exp(log_probs_batch - batch_data['old_log_probs'])
+        surr1 = ratios * batch_data['advantages']
+        surr2 = torch.clamp(ratios, 1 - eps_clip, 1 + eps_clip) * batch_data['advantages']
+        actor_loss = -torch.min(surr1, surr2).mean()
+
+        critic_loss = F.mse_loss(value_preds, batch_data['returns'])
+        return actor_loss, critic_loss
+
+    def apply_gradients(self, actor_loss, critic_loss):
+        """
+        Performs backward pass and updates actor and critic networks.
+        """
+        # --- Actor update ---
+        self.actor_optimizer.zero_grad()
+        actor_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=1.0)
+        self.actor_optimizer.step()
+
+        # --- Critic update ---
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
+        self.critic_optimizer.step()
+
+
+    def ppo_update(self, trajectory, advantages, returns, eps_clip=0.2, K_epochs=4):
+        """
+        Vectorized PPO update over multiple epochs.
+        """
+        # Prepare batch tensors
+        batch_data = self.prepare_batch(trajectory, advantages, returns)
+
+        for _ in range(K_epochs):
+            # Forward pass to get log_probs and values
+            log_probs_batch, value_preds = self.compute_log_probs_and_values(batch_data)
+
+            # Compute PPO losses
+            actor_loss, critic_loss = self.compute_ppo_losses(log_probs_batch, batch_data, value_preds, eps_clip)
+
+            # Perform gradient update
+            self.apply_gradients(actor_loss, critic_loss)
+
+        return actor_loss, critic_loss
+
+        
+    def learn(self, eps_clip=0.2, K_epochs=4, lam=0.95):
+        """
+        Main PPO learning loop.  
+        """
+        # 1. Collect trajectory
+        trajectory = self.collect_trajectory()
+
+        # 2. Compute GAE advantages and returns
+        advantages, returns = self.compute_gae(trajectory, lam)
+
+        # 3. PPO update
+        _, critic_loss = self.ppo_update(trajectory, advantages, returns, eps_clip, K_epochs)
+
+        self.goat_env.reset()
+        avg_reward = sum(trajectory['rewards'])/len(trajectory['rewards']) if trajectory['rewards'] else 0.0
+        return (avg_reward, critic_loss.detach().numpy(),self.entropies[-1],self.lengths[-1]) if len(trajectory['rewards']) > 0 else (0.0,0.0,0.0,0.0)
+    
+
+    def get_memory(self):
+        """
+        Returns the variables of the last collected trajectory as separate items.
+        Assumes self.trajectories always has exactly one trajectory.
+        """
+        if len(self.trajectories) == 0:
+            # No trajectory collected
+            return [], [], [], [], []
+        
+        traj = self.trajectories[0]  # only trajectory stored after learn
+        states = traj.get('states', [])
+        actions = traj.get('actions', [])
+        rewards = traj.get('rewards', [])
+        log_probs = traj.get('log_probs', [])
+        values = traj.get('values', [])
+
+        return states, actions, rewards, log_probs, values
+    
+    def clear_memory(self):
+        self.trajectories = []
+    
+
+    def check_output(self):
+        current_state = self.tiger_env.return_state()
+        action_probs = self.model.predict_action(current_state)
+        print('raw action probs',action_probs)
+
+    def _prepare_model_input(self, state, all_goats_placed_flag):
+        """
+        Flattens the board state and appends the goat placement flag to form the input for the model.
+        """
+        flattened_state = np.reshape(state, (1, state.shape[0] ** 2))  # Flatten 2D state to 1D
+        all_goats_placed_flag = torch.tensor(all_goats_placed_flag, dtype=torch.float32).view(1, 1)  # Make flag a 2D tensor
+        flattened_state = torch.tensor(flattened_state, dtype=torch.float32)  # Convert numpy to tensor
+        return torch.cat((flattened_state, all_goats_placed_flag), dim=1)  # Concatenate along the feature axis
+
+
+    def _split_action_probs(self, action_probs, size):
+        """
+        Splits the model output into two distributions:
+        - One for selecting a goat or a placement spot
+        - One for selecting a destination move for a goat
+        """
+        goat_or_spot_selection = F.softmax(action_probs[0:size ** 2], dim=0)  # First half of logits
+        goat_move_selection = F.softmax(action_probs[size ** 2:], dim=0)  # Second half of logits
+        return goat_or_spot_selection, goat_move_selection
+
+
+    def _get_available_spots(self, state, all_goats_placed_flag):
+        """
+        Returns a mask indicating which spots are valid for placing or selecting goats.
+        If all goats are placed, this also checks if the goat can actually move (not stuck).
+        """
+        available_spots = state == 0 if not all_goats_placed_flag else state == 2  # Determine base eligibility
+
+        if all_goats_placed_flag:
+            size = state.shape[0]
+            for idx in range(size * size):
+                if available_spots.flatten()[idx] == 1:
+                    x, y = divmod(idx, size)  # Convert flat index to coordinates
+                    legality = create_adjacent_mask_goat(state, x, y)  # Check move legality for goat
+                    if np.sum(legality) == 0:  # Goat is stuck
+                        available_spots[x, y] = 0  # Mark goat as unavailable
+
+        return torch.tensor(available_spots.flatten(), dtype=torch.float32)  # Return mask as flat tensor
+
+
+    def _filter_goat_moves(self, state, goat_or_spot_action, goat_move_selection):
+        """
+        Filters the goat move probabilities to only include valid destination spots for the selected goat.
+        """
+        x, y = action_converter(goat_or_spot_action, state.shape[0])  # Get coordinates of selected goat
+        move_legality_matrix = create_adjacent_mask_goat(state, x, y)  # Create legality matrix for its moves
+        legality_tensor = torch.tensor(move_legality_matrix.flatten(), dtype=torch.float32)  # Flatten and convert
+        #print('legality of move tensor', legality_tensor.view(state.shape[0], state.shape[0]))
+
+        goat_move_selection =goat_move_selection * legality_tensor  # Apply legality mask
+        #print('filtered goat move selection', goat_move_selection.view(state.shape[0], state.shape[0]))
+        return goat_move_selection
+    
+    def predict_action(self, state, all_goats_placed_flag):
+        # Prepare input for the neural network
+        model_input = self._prepare_model_input(state, all_goats_placed_flag)
+        #print('state',state)
+        #print('all_goats_placed_flag',all_goats_placed_flag)
+        # Get action probabilities from the model
+        #print('model input',model_input)
+        action_probs = self.actor.predict_probabilities(model_input)
+        #print('action probs',action_probs)
+        self.probs.append(action_probs)
+        # Separate probabilities into goat/spot selection and movement
+        goat_or_spot_selection, goat_move_selection = self._split_action_probs(action_probs, state.shape[0])
+
+        # Get mask of valid goat/spot selections depending on game phase
+        available_spots = self._get_available_spots(state, all_goats_placed_flag)
+
+        # Filter selection probabilities using the mask
+        goat_or_spot_selection = goat_or_spot_selection * available_spots
+        #print('filtered goat or spot selection', goat_or_spot_selection.view(state.shape[0], state.shape[0]))
+
+        # Normalize the distribution
+        if goat_or_spot_selection.sum() > 0:
+            goat_or_spot_selection /= goat_or_spot_selection.sum()
+        else:
+            raise ValueError("Goat or spot selection probabilities sum to 0")
+
+        # Sample a spot or goat to move
+        goat_or_spot_dist = Categorical(goat_or_spot_selection)
+        goat_or_spot_action = goat_or_spot_dist.sample()
+        #if not all_goats_placed_flag:
+            #print('spot selected', goat_or_spot_action)
+
+        # If in movement phase, process movement distribution
+        if all_goats_placed_flag:
+            #print('goat chosen to move', goat_or_spot_action)
+            goat_move_selection = self._filter_goat_moves(state, goat_or_spot_action, goat_move_selection)
+            #print('filtered goat move selection', goat_move_selection.view(state.shape[0], state.shape[0]))
+            # Normalize move distribution
+            if goat_move_selection.sum() > 0:
+                goat_move_selection /= goat_move_selection.sum()
+            else:
+                return ValueError("Goat move selection probabilities sum to 0")
+
+            # Sample move action
+            goat_move_dist = Categorical(goat_move_selection)
+            goat_move_action = goat_move_dist.sample()
+
+            return goat_or_spot_action, goat_move_action, goat_or_spot_dist, goat_move_dist
+
+        return goat_or_spot_action, None, goat_or_spot_dist, None
+
+    def predict_value(self, state, all_goats_placed_flag):
+        model_input = self._prepare_model_input(state, all_goats_placed_flag)
+        return self.critic.predict_value(model_input)
+    
+    def monitor_KL_divergence_multiple_states(self, epsilon=1e-8):
+        """
+        Tracks KL divergence across 3 fixed (state, flag) pairs with epsilon smoothing to avoid infinite KL.
+        Assumes two categorical distributions per state.
+        Returns dictionary of KL divergence values per monitoring state.
+        """
+        kl_dict = {}
+
+        for i in range(1, 4):
+            state, flag = getattr(self, f"monitoring_state_and_flag_{i}")
+            _, _, goat_or_spot_dist, dist_move = self.predict_action(state, flag)
+
+            # Store distributions as a tuple (goat_or_spot_dist, dist_move)
+            dist_list = getattr(self, f"monitoring_distributions_{i}")
+            dist_list.append((goat_or_spot_dist, dist_move))
+
+            if len(dist_list) > 1:
+                prev_goat_or_spot_dist, prev_dist_move = dist_list[-2]
+                curr_goat_or_spot_dist, curr_dist_move = dist_list[-1]
+
+                # Smooth probabilities by clamping to [epsilon, 1.0]
+                def smooth_dist(dist):
+                    if dist is None:
+                        return None
+                    probs = torch.clamp(dist.probs, epsilon, 1.0)
+                    # Re-normalize to ensure sum to 1 after clamping
+                    probs = probs / probs.sum(dim=-1, keepdim=True)
+                    return torch.distributions.Categorical(probs=probs)
+
+                prev_goat_or_spot_dist_smooth = smooth_dist(prev_goat_or_spot_dist)
+                curr_goat_or_spot_dist_smooth = smooth_dist(curr_goat_or_spot_dist)
+
+                kl_or_spot = torch.distributions.kl.kl_divergence(curr_goat_or_spot_dist_smooth, prev_goat_or_spot_dist_smooth).mean()
+
+                if curr_dist_move is not None and prev_dist_move is not None:
+                    prev_dist_move_smooth = smooth_dist(prev_dist_move)
+                    curr_dist_move_smooth = smooth_dist(curr_dist_move)
+                    kl_move = torch.distributions.kl.kl_divergence(curr_dist_move_smooth, prev_dist_move_smooth).mean()
+                    kl_total = kl_or_spot + kl_move
+                else:
+                    kl_total = kl_or_spot
+
+                kl_dict[f"monitoring_state_{i}_KL"] = kl_total.item()
+
+        return kl_dict
+    
+    def actor_load_model(self, model_path):
+        self.actor.load_state_dict(torch.load(model_path))
+
+    def critic_load_model(self, model_path):
+        self.critic.load_state_dict(torch.load(model_path))
                 
