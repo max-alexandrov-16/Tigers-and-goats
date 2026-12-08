@@ -13,7 +13,7 @@ class GOAT_ENV():
         self.max_number_of_turns = max_number_of_turns
         self.tiger_agent = tiger_agent
         self.board = Board(size) 
-        self.turn = 0
+        self.turn = 50
         self.goat_reward_scheme = goat_reward_scheme
         self.tiger_reward_scheme = tiger_reward_scheme
 
@@ -27,7 +27,11 @@ class GOAT_ENV():
     
     def step(self,action):
         reward = 0
+        #print(self.turn)
+        #print(int((self.turn + 1) / 2))
+        #print(self.board.max_number_of_goats)
         not_all_goats_placed = int((self.turn + 1) / 2) < self.board.max_number_of_goats
+        #print(not_all_goats_placed)
         if  not_all_goats_placed:
             self.board = place_goat(self.board, action)
             self.turn += 1
@@ -45,8 +49,6 @@ class GOAT_ENV():
         tiger_won = self.board.check_tiger_win(turn=self.turn)
         if tiger_won:
             reward = self.goat_reward_scheme["losing"]
-        elif tiger_reward == self.tiger_reward_scheme["eating"]:
-            reward = self.goat_reward_scheme["eaten"]
         return reward
 
     

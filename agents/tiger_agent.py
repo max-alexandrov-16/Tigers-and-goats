@@ -3,7 +3,7 @@ import numpy as np
 from torch import nn
 from torch.nn import functional as F
 from torch.distributions import Categorical
-from helpers import create_adjacent_mask_tiger,action_converter,print_board_pretty
+from helpers.helpers import create_adjacent_mask_tiger,action_converter,print_board_pretty
 
 class TigerAgent():
 
@@ -53,7 +53,7 @@ class TigerAgent():
         if len(self.monitoring_distributions) > 1:
             kl_div = torch.distributions.kl.kl_divergence(self.monitoring_distributions[-1],self.monitoring_distributions[-2])
             return kl_div.detach().numpy()
-        
+         
     def learn(self):
         rewards = []
         log_probs = []
